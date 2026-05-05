@@ -1,4 +1,4 @@
-"""Sweep portfolio configurations and rank by risk-adjusted return."""
+"""Run all strategies on the same universe, compare, and report."""
 
 from __future__ import annotations
 
@@ -7,54 +7,24 @@ import random
 import statistics
 from dataclasses import dataclass
 
-from returns import HORIZON_YEARS, simulate_portfolio
-from scoring import ScoredCandidate
-
-STARTING_CAPITAL = 10_000.0
-
-
-def _alloc_equal(picks: list[ScoredCandidate], capital: float) -> list[tuple[str, float, float]]:
-    n = len(picks)
-    each = capital / n
-    return [(p.name, each, p.composite) for p in picks]
-
-
-def _alloc_conviction(picks: list[ScoredCandidate], capital: float) -> list[tuple[str, float, float]]:
-    weights = [p.composite for p in picks]
-    s = sum(weights) or 1.0
-    return [(p.name, capital * (w / s), p.composite) for p, w in zip(picks, weights)]
-
-
-def _alloc_top_heavy(picks: list[ScoredCandidate], capital: float) -> list[tuple[str, float, float]]:
-    """Kelly-cap inspired: weight by composite^2, capped at 25% per position."""
-    raw = [p.composite ** 2 for p in picks]
-    s = sum(raw) or 1.0
-    weights = [r / s for r in raw]
-    weights = [min(w, 0.25) for w in weights]
-    s2 = sum(weights) or 1.0
-    weights = [w / s2 for w in weights]
-    return [(p.name, capital * w, p.composite) for p, w in zip(picks, weights)]
-
-
-SIZING_RULES = {
-    "equal": _alloc_equal,
-    "conviction": _alloc_conviction,
-    "top_heavy": _alloc_top_heavy,
-}
+from engine import STARTING_CAPITAL, STRATEGIES, Telemetry
+from returns import HORIZON_MONTHS
+from signals import ScoredCandidate
 
 
 @dataclass
-class ConfigResult:
-    n_positions: int
-    sizing: str
-    reserve_pct: float
-    mean_end: float
-    median_end: float
-    p5_end: float
-    p95_end: float
+class StrategyResult:
+    name: str
+    mean: float
+    median: float
+    p5: float
+    p95: float
     irr_median: float
     loss_prob: float
-    composite_score: float
+    sortino: float
+    avg_top1: float
+    avg_top3: float
+    avg_drawdown: float
 
 
 def _irr(start: float, end: float, years: float) -> float:
@@ -63,68 +33,70 @@ def _irr(start: float, end: float, years: float) -> float:
     return (end / start) ** (1.0 / years) - 1.0
 
 
-def evaluate_config(
+def _modified_sortino(ends: list[float]) -> float:
+    """Mean excess return / downside deviation around STARTING_CAPITAL.
+
+    Apply a small downside floor (1% of starting capital) so a strategy that
+    is merely lucky on a finite sample doesn't get an infinite score.
+    """
+    excess = [e - STARTING_CAPITAL for e in ends]
+    mean_excess = statistics.fmean(excess)
+    downside = [min(0.0, x) ** 2 for x in excess]
+    dd = math.sqrt(statistics.fmean(downside))
+    floor = 0.01 * STARTING_CAPITAL
+    return mean_excess / max(dd, floor)
+
+
+def evaluate_strategy(
+    name: str,
     universe: list[ScoredCandidate],
-    n_positions: int,
-    sizing: str,
-    reserve_pct: float,
     trials: int,
     seed: int,
-) -> ConfigResult:
-    if n_positions > len(universe):
-        n_positions = len(universe)
-    picks = universe[:n_positions]
-    invest_capital = STARTING_CAPITAL * (1.0 - reserve_pct)
-    reserve = STARTING_CAPITAL - invest_capital
-    allocator = SIZING_RULES[sizing]
-    allocations = allocator(picks, invest_capital)
-
-    rng = random.Random(seed)
+) -> tuple[StrategyResult, list[Telemetry]]:
+    fn = STRATEGIES[name]
     ends: list[float] = []
-    for _ in range(trials):
-        end, _ = simulate_portfolio(rng, allocations, cash_reserve=reserve)
-        ends.append(end)
+    top1s: list[float] = []
+    top3s: list[float] = []
+    drawdowns: list[float] = []
+    samples: list[Telemetry] = []
+    rng = random.Random(seed)
+    for i in range(trials):
+        sub_rng = random.Random(rng.randint(0, 2**31 - 1))
+        tel = fn(sub_rng, universe)
+        ends.append(tel.ending_value)
+        top1s.append(tel.top1_contribution)
+        top3s.append(tel.top3_contribution)
+        drawdowns.append(tel.max_drawdown)
+        if i < 3:
+            samples.append(tel)
 
     ends.sort()
-    mean_end = statistics.fmean(ends)
-    median_end = ends[len(ends) // 2]
-    p5 = ends[int(0.05 * len(ends))]
-    p95 = ends[int(0.95 * len(ends))]
-    irr = _irr(STARTING_CAPITAL, median_end, HORIZON_YEARS)
-    loss_prob = sum(1 for e in ends if e < STARTING_CAPITAL) / len(ends)
-
-    # Composite ranking metric: favor median (robust under power-law), reward
-    # mean upside, penalize downside dispersion below starting capital.
-    downside = [max(0.0, STARTING_CAPITAL - e) for e in ends]
-    downside_dev = math.sqrt(statistics.fmean([d * d for d in downside]))
-    composite = median_end + 0.3 * mean_end - 0.5 * downside_dev
-
-    return ConfigResult(
-        n_positions=n_positions,
-        sizing=sizing,
-        reserve_pct=reserve_pct,
-        mean_end=mean_end,
-        median_end=median_end,
-        p5_end=p5,
-        p95_end=p95,
-        irr_median=irr,
-        loss_prob=loss_prob,
-        composite_score=composite,
+    result = StrategyResult(
+        name=name,
+        mean=statistics.fmean(ends),
+        median=ends[len(ends) // 2],
+        p5=ends[max(0, int(0.05 * len(ends)))],
+        p95=ends[min(len(ends) - 1, int(0.95 * len(ends)))],
+        irr_median=_irr(STARTING_CAPITAL, ends[len(ends) // 2],
+                        HORIZON_MONTHS / 12.0),
+        loss_prob=sum(1 for e in ends if e < STARTING_CAPITAL) / len(ends),
+        sortino=_modified_sortino(ends),
+        avg_top1=statistics.fmean(top1s),
+        avg_top3=statistics.fmean(top3s),
+        avg_drawdown=statistics.fmean(drawdowns),
     )
+    return result, samples
 
 
-def sweep(
+def evaluate_all(
     universe: list[ScoredCandidate],
-    trials: int = 10_000,
+    trials: int = 5000,
     seed: int = 42,
-) -> list[ConfigResult]:
-    configs: list[ConfigResult] = []
-    for n in (5, 10, 15, 20):
-        for sizing in SIZING_RULES:
-            for reserve in (0.0, 0.20):
-                if n > len(universe):
-                    continue
-                cfg = evaluate_config(universe, n, sizing, reserve, trials, seed)
-                configs.append(cfg)
-    configs.sort(key=lambda c: c.composite_score, reverse=True)
-    return configs
+) -> tuple[list[StrategyResult], dict[str, list[Telemetry]]]:
+    results: list[StrategyResult] = []
+    samples: dict[str, list[Telemetry]] = {}
+    for name in STRATEGIES:
+        r, s = evaluate_strategy(name, universe, trials, seed)
+        results.append(r)
+        samples[name] = s
+    return results, samples

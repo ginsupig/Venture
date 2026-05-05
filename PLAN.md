@@ -1,84 +1,115 @@
-# VC Seed Returns Simulation — Plan
+# Seed Allocator — Design
 
-Real-world simulation of seed-stage VC returns over a 5-year horizon, starting
-from a $10,000 portfolio.
+Allocate $10,000 across early-stage candidates, simulate 5-year outcomes, and
+beat naive baselines under a power-law payoff distribution.
 
-## Goals
+## Framing
 
-1. Discover real seed-stage candidates from three independent public sources.
-2. Score and select candidates using signals from all three sources.
-3. Simulate 5-year returns under empirically-grounded outcome distributions.
-4. Optimize position sizing and portfolio allocation to maximize risk-adjusted
-   return on $10,000 starting capital.
+Seed allocation is a multi-armed bandit with four hard features:
 
-## Three Candidate Sources
+1. **Power-law payoffs.** Most arms return zero. ~3% return >50x. Mean is
+   driven by the tail — point estimates are useless without uncertainty.
+2. **Costly pulls.** Each pick consumes finite capital. We can't sample
+   everything cheaply.
+3. **Noisy ex-ante signals.** Public sources tell us something but not
+   enough. Posteriors are wide.
+4. **Follow-on optionality.** Once we own a position, monthly observations
+   update its posterior — and we can pull again on confirmed winners.
 
-All public, free, no auth required.
+These features dictate the design.
 
-| Source           | Signal                            | API                                 |
-|------------------|-----------------------------------|-------------------------------------|
-| Hacker News      | Launch traction, community pull   | Algolia HN Search API               |
-| GitHub trending  | Technical momentum, dev adoption  | GitHub Search API (created:>recent) |
-| Product Hunt     | Consumer/product launch traction  | Public RSS feed                     |
+## Components
 
-Each source produces a `Candidate` with a normalized signal score in `[0, 1]`.
+### Selection — Thompson sampling on signal posteriors
+Rather than ranking by point-estimate composite score (which ignores
+uncertainty and systematically underweights candidates with high upside but
+sparse signals), we model each candidate's "expected log return" as a
+Normal posterior. Mean is derived from the three-source signal stack;
+variance shrinks with source coverage. Thompson sampling — drawing from the
+posterior and ranking by the draw — naturally surfaces high-variance
+candidates often enough to capture the right tail. This is the Babe Ruth
+effect made operational.
 
-## Selection
+### Sizing — fractional Kelly with hard caps
+Full Kelly under power-law payoffs is unstable: a single bad estimate
+bankrupts the portfolio. Fractional Kelly (0.25×, the practitioner default)
+plus a 20% hard per-position cap is empirically robust and matches what
+disciplined seed managers actually do. We compute Kelly fraction per
+candidate from the conviction-adjusted outcome distribution.
 
-For each candidate we compute:
+### Pacing — vintage diversification
+Deploy capital across time, not all at once. Empirical fund-level data
+(Ang & Sorensen, Cambridge Associates) shows vintage diversification
+materially reduces variance without lowering expected return. We deploy
+30% in months 0–6, 30% in months 6–18, hold 40% as follow-on reserve.
 
-- `s_hn`  — log-scaled HN points + comments
-- `s_gh`  — log-scaled GitHub stars-per-day since creation
-- `s_ph`  — Product Hunt rank/upvote position
+### Follow-on — Bayesian + multi-period confirmation
+Each month, observed signals update each position's posterior. We trigger
+follow-on capital only when:
+- posterior mean has increased ≥1.0 std dev for ≥3 consecutive months, AND
+- mark-to-market has hit 2×, AND
+- position is not at concentration cap.
 
-A composite score weights signal agreement (candidates appearing in >1 source
-get a bonus) since multi-source presence empirically correlates with later
-funding success.
+Multi-period confirmation prevents trigger-on-noise. Top funds reserve
+~50% for follow-ons; we go 40% to keep some recycling room.
 
-Top-N candidates by composite score form the investable universe.
+### Risk governance
+- Per-position cap: 20% of cost basis
+- Sector concentration alert at 40% (warning, not auto-action)
+- Drawdown pause at -30%: no new deployments, support top 3 only
+- No bypass mode — disciplined caps win on long horizons
 
-## Return Model
+### Outcome model
+Power-law buckets calibrated to public seed data:
 
-Seed-stage outcomes follow a power law. Empirical baseline (Correlation
-Ventures, AngelList data, Crunchbase exits 2010–2020):
+| Outcome | Probability | Multiple |
+|---|---|---|
+| Total loss | 0.65 | 0× |
+| Sub-1× | 0.10 | 0.1–1× |
+| 1–3× | 0.15 | 1–3× |
+| 3–10× | 0.07 | 3–10× |
+| 10–50× | 0.025 | 10–50× |
+| 50×+ | 0.005 | 50–300× |
 
-| Outcome bucket | Probability | Multiple range |
-|----------------|-------------|----------------|
-| Total loss     | 0.65        | 0x             |
-| Sub-1x         | 0.10        | 0.1–1x         |
-| 1–3x           | 0.15        | 1–3x           |
-| 3–10x          | 0.07        | 3–10x          |
-| 10–50x         | 0.025       | 10–50x         |
-| 50x+           | 0.005       | 50–100x        |
+Conviction modifier: a candidate's composite score skews probabilities
+toward the upper tail without eliminating loss risk — this matches actual
+top-quartile vs median manager dispersion data.
 
-Conviction modifier: a candidate's composite score skews its outcome bucket
-probabilities toward the upper tail (better picks → fatter right tail), but
-even top picks retain meaningful loss probability — this is realistic.
+### Trajectory model
+Hidden terminal multiple sampled at investment. Monthly mark-to-market
+follows a shape determined by terminal:
+- Losers (M<1): exponential decay
+- Modest (1≤M<5): linear ramp
+- Winners (M≥5): late-curving sigmoid (slow then fast)
 
-Exit timing: uniformly distributed over years 2–7 with truncation at year 5
-for the simulation horizon. Unexited positions are marked-to-market at the
-expected residual value.
+Observable monthly score = noisy estimate of terminal quality. EMA
+smoothing (α=0.3) plus 3-month confirmation gates triggers.
 
-## Optimization
+## Evaluation
 
-Sweep portfolio configurations across:
+Three naive baselines run on the same candidate universe and outcome
+realizations:
 
-- **Number of positions:** 5, 10, 15, 20
-- **Sizing rule:** equal-weight | conviction-weighted | top-heavy (Kelly-cap)
-- **Reserve:** 0% | 20% follow-on reserve
+1. **B1 — equal-weight single-shot:** $10k / N picks, no follow-ons, no pacing.
+2. **B2 — conviction-weighted single-shot:** weights ∝ composite score.
+3. **B3 — V30-style aggressive:** breakout-mode allocations bypassing caps.
 
-Run N=10,000 Monte Carlo trials per configuration. Rank by:
-
+The proposed allocator (call it **TKP** — Thompson + Kelly + Pacing) must
+beat all three on:
+- Median ending value (robust under power law)
 - Mean ending value
-- Median ending value (more robust under power-law)
-- 5-year IRR
-- Loss probability (`P(end < $10k)`)
-- A composite score: `median + 0.3 * mean - 0.5 * downside_deviation`
+- Modified Sortino (mean / downside-deviation)
+- Loss probability
+
+10,000 Monte Carlo trials. If TKP fails, output says so plainly.
 
 ## Files
 
-- `seed_sources.py` — three source connectors → unified `Candidate` list
-- `scoring.py` — signal normalization, composite score, selection
-- `returns.py` — outcome distributions, exit timing, portfolio P&L
-- `optimize.py` — config sweep, Monte Carlo, ranking
-- `main.py` — end-to-end runner (fetch → select → simulate → optimize → print)
+- `seed_sources.py` — three public source connectors (HN, GitHub, PH)
+- `signals.py` — FS/IS/MS derivation, posterior construction
+- `bandit.py` — Thompson sampling selection
+- `kelly.py` — fractional Kelly sizing
+- `returns.py` — outcome distribution + monthly trajectory
+- `engine.py` — monthly time-stepped portfolio engine (TKP + baselines)
+- `optimize.py` — sweep, baseline comparison, dashboard metrics
+- `main.py` — orchestrator
